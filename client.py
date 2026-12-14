@@ -2,6 +2,7 @@ import argparse
 import getpass
 import json
 import socket
+import threading
 
 from protocol import recv_frame, send_frame
 
@@ -20,6 +21,18 @@ def authenticate(sock):
         if reply_type == AUTH_OK:
             return
 
+def receive(sock):
+    try:
+        while True:
+            msg_type, payload = recv_frame(sock)
+            if msg_type == MSG:
+                data = json.loads(payload)
+                print(f"\n{data['from']}: {data['text']}\n> ", end="", flush=True)
+            else:
+                print(f"\nserver: {payload.decode()}\n> ", end="", flush=True)
+    except (OSError, ValueError):
+        print("\ndisconnected")
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", required=True)
@@ -28,14 +41,18 @@ def main():
 
     with socket.create_connection((args.host, args.port)) as sock:
         authenticate(sock)
-        print("type /quit to leave")
+        print("send with: @name message   (/quit to leave)")
+        threading.Thread(target=receive, args=(sock,), daemon=True).start()
         while True:
             text = input("> ")
             if text == "/quit":
                 break
-            send_frame(sock, MSG, text.encode())
-            _, payload = recv_frame(sock)
-            print("server:", payload.decode())
+            if not text.startswith("@") or " " not in text:
+                print("use: @name message")
+                continue
+            to, message = text[1:].split(" ", 1)
+            data = json.dumps({"to": to, "text": message})
+            send_frame(sock, MSG, data.encode())
 
 if __name__ == "__main__":
     main()
