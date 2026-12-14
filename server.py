@@ -1,13 +1,35 @@
 import argparse
+import json
 import socket
 import threading
 
+from auth import check_login, register
 from protocol import recv_frame, send_frame
 
-def handle_client(conn, addr):
+MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
+
+def authenticate(conn, users_file):
+    while True:
+        msg_type, payload = recv_frame(conn)
+        try:
+            data = json.loads(payload)
+            username, password = str(data["username"]), str(data["password"])
+        except (ValueError, KeyError, TypeError, RecursionError):
+            send_frame(conn, ERROR, b"bad request")
+            continue
+        ok = (msg_type == REGISTER and register(users_file, username, password)) or \
+             (msg_type == LOGIN and check_login(users_file, username, password))
+        if ok:
+            send_frame(conn, AUTH_OK, b"welcome")
+            return username
+        send_frame(conn, ERROR, b"wrong details or name taken")
+
+def handle_client(conn, addr, users_file):
     print("connected:", addr)
     with conn:
         try:
+            username = authenticate(conn, users_file)
+            print("logged in:", username)
             while True:
                 msg_type, payload = recv_frame(conn)
                 send_frame(conn, msg_type, payload)   # echo for now
@@ -18,13 +40,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--users", default="users.json")
     args = parser.parse_args()
 
     with socket.create_server((args.host, args.port)) as server:
         print("listening on", args.host, args.port)
         while True:
             conn, addr = server.accept()
-            threading.Thread(target=handle_client, args=(conn, addr), daemon=True).start()
+            threading.Thread(target=handle_client, args=(conn, addr, args.users), daemon=True).start()
 
 if __name__ == "__main__":
     main()
