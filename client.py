@@ -1,9 +1,24 @@
 import argparse
+import getpass
+import json
 import socket
 
 from protocol import recv_frame, send_frame
 
-MSG = 1
+MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
+
+def authenticate(sock):
+    while True:
+        choice = input("(r)egister or (l)ogin? ")
+        msg_type = REGISTER if choice == "r" else LOGIN
+        username = input("username: ")
+        password = getpass.getpass("password: ")
+        data = json.dumps({"username": username, "password": password})
+        send_frame(sock, msg_type, data.encode())
+        reply_type, payload = recv_frame(sock)
+        print("server:", payload.decode())
+        if reply_type == AUTH_OK:
+            return
 
 def main():
     parser = argparse.ArgumentParser()
@@ -12,7 +27,8 @@ def main():
     args = parser.parse_args()
 
     with socket.create_connection((args.host, args.port)) as sock:
-        print("connected, type /quit to leave")
+        authenticate(sock)
+        print("type /quit to leave")
         while True:
             text = input("> ")
             if text == "/quit":
