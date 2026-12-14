@@ -8,6 +8,35 @@ from protocol import recv_frame, send_frame
 
 MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
 
+online = {}                      # username -> (socket, send lock)
+online_lock = threading.Lock()
+
+def send_safe(conn, lock, msg_type, payload):
+    with lock:
+        send_frame(conn, msg_type, payload)
+
+def chat(conn, lock, username):
+    while True:
+        msg_type, payload = recv_frame(conn)
+        if msg_type != MSG:
+            continue
+        try:
+            data = json.loads(payload)
+            to, text = str(data["to"]), str(data["text"])[:4000]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            send_safe(conn, lock, ERROR, b"bad message")
+            continue
+        with online_lock:
+            target = online.get(to)
+        if target is None:
+            send_safe(conn, lock, ERROR, b"user is not online")
+            continue
+        out = json.dumps({"from": username, "text": text}).encode()
+        try:
+            send_safe(*target, MSG, out)
+        except OSError:
+            send_safe(conn, lock, ERROR, b"could not deliver")
+
 def authenticate(conn, users_file):
     while True:
         msg_type, payload = recv_frame(conn)
@@ -26,15 +55,21 @@ def authenticate(conn, users_file):
 
 def handle_client(conn, addr, users_file):
     print("connected:", addr)
+    lock = threading.Lock()
+    username = None
     with conn:
         try:
             username = authenticate(conn, users_file)
+            with online_lock:
+                online[username] = (conn, lock)
             print("logged in:", username)
-            while True:
-                msg_type, payload = recv_frame(conn)
-                send_frame(conn, msg_type, payload)   # echo for now
-        except (ConnectionError, ValueError) as e:
+            chat(conn, lock, username)
+        except (OSError, ValueError) as e:
             print("disconnected:", addr, e)
+        finally:
+            with online_lock:
+                if online.get(username) == (conn, lock):
+                    del online[username]
 
 def main():
     parser = argparse.ArgumentParser()
