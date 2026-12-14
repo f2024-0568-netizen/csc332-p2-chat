@@ -1,9 +1,11 @@
 import argparse
 import getpass
 import json
+import os
 import socket
 import threading
 
+from filetransfer import FILE_CHUNK, FILE_END, FILE_OFFER, FileReceiver, send_file
 from protocol import recv_frame, send_frame
 
 MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
@@ -22,10 +24,13 @@ def authenticate(sock):
             return
 
 def receive(sock):
+    files = FileReceiver()
     try:
         while True:
             msg_type, payload = recv_frame(sock)
-            if msg_type == MSG:
+            if msg_type in (FILE_OFFER, FILE_CHUNK, FILE_END):
+                files.handle(msg_type, payload)
+            elif msg_type == MSG:
                 data = json.loads(payload)
                 print(f"\n{data['from']}: {data['text']}\n> ", end="", flush=True)
             else:
@@ -41,12 +46,19 @@ def main():
 
     with socket.create_connection((args.host, args.port)) as sock:
         authenticate(sock)
-        print("send with: @name message   (/quit to leave)")
+        print("send with: @name message   /send name path   (/quit to leave)")
         threading.Thread(target=receive, args=(sock,), daemon=True).start()
         while True:
             text = input("> ")
             if text == "/quit":
                 break
+            if text.startswith("/send "):
+                parts = text.split(" ", 2)
+                if len(parts) == 3 and os.path.isfile(os.path.expanduser(parts[2])):
+                    send_file(sock, parts[1], os.path.expanduser(parts[2]))
+                else:
+                    print("use: /send name path-to-file")
+                continue
             if not text.startswith("@") or " " not in text:
                 print("use: @name message")
                 continue
