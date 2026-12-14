@@ -4,6 +4,7 @@ import socket
 import threading
 
 from auth import check_login, register
+from filetransfer import FILE_CHUNK, FILE_END, FILE_OFFER, ID_LEN
 from protocol import recv_frame, send_frame
 
 MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
@@ -15,9 +16,44 @@ def send_safe(conn, lock, msg_type, payload):
     with lock:
         send_frame(conn, msg_type, payload)
 
+def forward_file(conn, lock, username, routes, msg_type, payload):
+    if msg_type == FILE_OFFER:
+        try:
+            offer = json.loads(payload)
+            to, transfer_id = str(offer["to"]), str(offer["id"])
+            offer["name"] = str(offer["name"])[-100:]
+            offer["from"] = username
+        except (ValueError, KeyError, TypeError, RecursionError):
+            send_safe(conn, lock, ERROR, b"bad file offer")
+            return
+        routes[transfer_id] = to
+        payload = json.dumps(offer).encode()
+    else:
+        transfer_id = payload[:ID_LEN].decode(errors="ignore")
+        to = routes.get(transfer_id)
+        if to is None:
+            return
+    with online_lock:
+        target = online.get(to)
+    if target is None:
+        routes.pop(transfer_id, None)
+        send_safe(conn, lock, ERROR, b"user is not online")
+        return
+    try:
+        send_safe(*target, msg_type, payload)
+    except OSError:
+        routes.pop(transfer_id, None)
+        send_safe(conn, lock, ERROR, b"could not deliver")
+    if msg_type == FILE_END:
+        routes.pop(transfer_id, None)
+
 def chat(conn, lock, username):
+    routes = {}                  # transfer id -> receiver
     while True:
         msg_type, payload = recv_frame(conn)
+        if msg_type in (FILE_OFFER, FILE_CHUNK, FILE_END):
+            forward_file(conn, lock, username, routes, msg_type, payload)
+            continue
         if msg_type != MSG:
             continue
         try:
