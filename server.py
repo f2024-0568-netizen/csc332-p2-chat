@@ -6,6 +6,8 @@ import threading
 from auth import check_login, register
 from filetransfer import FILE_CHUNK, FILE_END, FILE_OFFER, ID_LEN
 import storage
+from config import load_config
+from discovery import PresenceServer
 from protocol import recv_frame, send_frame
 
 MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
@@ -177,7 +179,13 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--users", default="users.json")
     parser.add_argument("--db", default="chat.db")
+    parser.add_argument("--config", default="config.json")
     args = parser.parse_args()
+    config = load_config(args.config)
+    config["tcp_port"] = args.port
+    presence = PresenceServer(config)
+    threading.Thread(target=presence.run, daemon=True).start()
+    print("discovery on UDP", config["discovery_group"], config["discovery_port"])
     global DB_PATH
     DB_PATH = args.db
     storage.init(DB_PATH)
