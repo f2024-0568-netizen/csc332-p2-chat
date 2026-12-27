@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 import os
 import socket
 import ssl
@@ -17,6 +18,8 @@ HISTORY = 9
 GROUP = 10
 STATUS = 11
 STATUS_KINDS = ("typing", "delivered", "read")
+
+log = logging.getLogger("chat")
 
 DB_PATH = "chat.db"             # set from --db in main()
 
@@ -180,12 +183,12 @@ def authenticate(conn, users_file):
         send_frame(conn, ERROR, b"wrong details or name taken")
 
 def handle_client(conn, addr, users_file, tls_context=None):
-    print("connected:", addr)
+    log.info("connected: %s", addr)
     if tls_context is not None:
         try:
             conn = tls_context.wrap_socket(conn, server_side=True)
         except (OSError, ValueError) as e:     # includes ssl.SSLError
-            print("TLS handshake failed:", addr, e)
+            log.warning("TLS handshake failed: %s %s", addr, e)
             conn.close()
             return
     lock = threading.Lock()
@@ -195,13 +198,13 @@ def handle_client(conn, addr, users_file, tls_context=None):
             username = authenticate(conn, users_file)
             with online_lock:
                 online[username] = (conn, lock)
-            print("logged in:", username)
+            log.info("logged in: %s", username)
             for m in storage.take_pending(DB_PATH, username):
                 send_safe(conn, lock, MSG, json.dumps(
                     {"from": m["from"], "text": "(offline) " + m["text"]}).encode())
             chat(conn, lock, username)
         except (OSError, ValueError) as e:
-            print("disconnected:", addr, e)
+            log.info("disconnected: %s %s", addr, e)
         finally:
             with online_lock:
                 if online.get(username) == (conn, lock):
@@ -216,7 +219,10 @@ def main():
     parser.add_argument("--config", default="config.json")
     parser.add_argument("--cert", help="TLS certificate file (turns TLS on)")
     parser.add_argument("--key", help="TLS private key file")
+    parser.add_argument("--log", default="server.log", help="log file")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        handlers=[logging.StreamHandler(), logging.FileHandler(args.log)])
     tls_context = None
     if args.cert:
         tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -224,20 +230,20 @@ def main():
         tls_context.load_cert_chain(args.cert, args.key)
         if os.environ.get("SSLKEYLOGFILE"):          # lets Wireshark decrypt our own captures
             tls_context.keylog_filename = os.environ["SSLKEYLOGFILE"]
-        print("TLS is on")
+        log.info("TLS is on")
     else:
-        print("WARNING: TLS is off, traffic is readable on the network")
+        log.warning("TLS is off, traffic is readable on the network")
     config = load_config(args.config)
     config["tcp_port"] = args.port
     presence = PresenceServer(config)
     threading.Thread(target=presence.run, daemon=True).start()
-    print("discovery on UDP", config["discovery_group"], config["discovery_port"])
+    log.info("discovery on UDP %s %s", config["discovery_group"], config["discovery_port"])
     global DB_PATH
     DB_PATH = args.db
     storage.init(DB_PATH)
 
     with socket.create_server((args.host, args.port)) as server:
-        print("listening on", args.host, args.port)
+        log.info("listening on %s %s", args.host, args.port)
         while True:
             conn, addr = server.accept()
             threading.Thread(target=handle_client, args=(conn, addr, args.users, tls_context), daemon=True).start()
