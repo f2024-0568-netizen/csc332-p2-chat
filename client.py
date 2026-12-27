@@ -3,6 +3,7 @@ import getpass
 import json
 import os
 import socket
+import ssl
 import threading
 import time
 
@@ -67,6 +68,7 @@ def main():
     parser.add_argument("--host", help="server address; leave out to find it automatically")
     parser.add_argument("--port", type=int)
     parser.add_argument("--config", default="config.json")
+    parser.add_argument("--cafile", help="server certificate file (turns TLS on)")
     args = parser.parse_args()
     config = load_config(args.config)
 
@@ -80,7 +82,21 @@ def main():
         host, port = found[0], args.port or found[1]
         print("found server at", host, port)
 
-    with socket.create_connection((host, port)) as sock:
+    raw = socket.create_connection((host, port))
+    if args.cafile:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        if os.environ.get("SSLKEYLOGFILE"):          # lets Wireshark decrypt our own captures
+            context.keylog_filename = os.environ["SSLKEYLOGFILE"]
+        context.load_verify_locations(args.cafile)   # only trust our own certificate
+        context.check_hostname = False               # we connect by IP; the pinned certificate is the check
+        try:
+            raw = context.wrap_socket(raw)
+        except ssl.SSLError as e:
+            print("TLS failed:", e)
+            return
+        print("secure connection:", raw.version())
+    with raw as sock:
         authenticate(sock)
         threading.Thread(target=heartbeat_loop, args=(config, host, my_name, show_presence),
                          daemon=True).start()
