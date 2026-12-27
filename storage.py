@@ -10,6 +10,8 @@ def init(path):
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             sender TEXT NOT NULL, recipient TEXT NOT NULL, text TEXT NOT NULL,
             ts REAL NOT NULL, delivered INTEGER NOT NULL DEFAULT 0)""")
+        db.execute("CREATE TABLE IF NOT EXISTS group_members "
+                   "(grp TEXT NOT NULL, user TEXT NOT NULL, PRIMARY KEY (grp, user))")
 
 def save_message(path, sender, recipient, text, delivered):
     with LOCK, sqlite3.connect(path) as db:
@@ -30,3 +32,24 @@ def history(path, a, b, limit=20):
                           "(sender=? AND recipient=?) OR (sender=? AND recipient=?) "
                           "ORDER BY id DESC LIMIT ?", (a, b, b, a, limit)).fetchall()
     return [{"from": r[0], "text": r[1], "ts": r[2]} for r in reversed(rows)]
+
+def create_group(path, name, user):
+    """Create a group with user as first member. False if the name is taken."""
+    with LOCK, sqlite3.connect(path) as db:
+        if db.execute("SELECT 1 FROM group_members WHERE grp=?", (name,)).fetchone():
+            return False
+        db.execute("INSERT INTO group_members (grp, user) VALUES (?,?)", (name, user))
+    return True
+
+def join_group(path, name, user):
+    """Add user to an existing group. False if the group does not exist."""
+    with LOCK, sqlite3.connect(path) as db:
+        if not db.execute("SELECT 1 FROM group_members WHERE grp=?", (name,)).fetchone():
+            return False
+        db.execute("INSERT OR IGNORE INTO group_members (grp, user) VALUES (?,?)", (name, user))
+    return True
+
+def group_members(path, name):
+    with LOCK, sqlite3.connect(path) as db:
+        rows = db.execute("SELECT user FROM group_members WHERE grp=?", (name,)).fetchall()
+    return [r[0] for r in rows]
