@@ -6,14 +6,19 @@ import socket
 import threading
 import time
 
+from config import load_config
+from discovery import find_server, heartbeat_loop
 from filetransfer import FILE_CHUNK, FILE_END, FILE_OFFER, FileReceiver, send_file
 from protocol import recv_frame, send_frame
 
 MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
 HISTORY = 9
 GROUP = 10
+my_name = None
+online_now = []
 
 def authenticate(sock):
+    global my_name
     while True:
         choice = input("(r)egister or (l)ogin? ")
         msg_type = REGISTER if choice == "r" else LOGIN
@@ -24,6 +29,7 @@ def authenticate(sock):
         reply_type, payload = recv_frame(sock)
         print("server:", payload.decode())
         if reply_type == AUTH_OK:
+            my_name = username
             return
 
 def receive(sock):
@@ -47,15 +53,38 @@ def receive(sock):
     except (OSError, ValueError):
         print("\ndisconnected")
 
+def show_presence(names, previous):
+    global online_now
+    online_now = names
+    if previous is not None:
+        for name in sorted(set(names) - set(previous)):
+            print(f"\n* {name} is online\n> ", end="", flush=True)
+        for name in sorted(set(previous) - set(names)):
+            print(f"\n* {name} went offline\n> ", end="", flush=True)
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--host", required=True)
-    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--host", help="server address; leave out to find it automatically")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--config", default="config.json")
     args = parser.parse_args()
+    config = load_config(args.config)
 
-    with socket.create_connection((args.host, args.port)) as sock:
+    host, port = args.host, args.port or config["tcp_port"]
+    if host is None:
+        print("looking for a server on the network...")
+        found = find_server(config)
+        if found is None:
+            print("no server found, use --host")
+            return
+        host, port = found[0], args.port or found[1]
+        print("found server at", host, port)
+
+    with socket.create_connection((host, port)) as sock:
         authenticate(sock)
-        print("send with: @name message   /send name path   /history name   /group create|join name   #group message   (/quit to leave)")
+        threading.Thread(target=heartbeat_loop, args=(config, host, my_name, show_presence),
+                         daemon=True).start()
+        print("send with: @name message   /send name path   /history name   /online   /group create|join name   #group message   (/quit to leave)")
         threading.Thread(target=receive, args=(sock,), daemon=True).start()
         while True:
             text = input("> ")
@@ -67,6 +96,9 @@ def main():
                     send_file(sock, parts[1], os.path.expanduser(parts[2]))
                 else:
                     print("use: /send name path-to-file")
+                continue
+            if text == "/online":
+                print("online:", ", ".join(online_now) or "(none yet)")
                 continue
             if text.startswith("/history "):
                 send_frame(sock, HISTORY, json.dumps({"with": text[9:].strip()}).encode())
