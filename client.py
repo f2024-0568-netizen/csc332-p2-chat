@@ -6,6 +6,7 @@ import socket
 import ssl
 import threading
 import time
+import uuid
 
 from config import load_config
 from discovery import find_server, heartbeat_loop
@@ -15,7 +16,35 @@ from protocol import recv_frame, send_frame
 MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
 HISTORY = 9
 GROUP = 10
+STATUS = 11
 my_name = None
+SEND_LOCK = threading.Lock()     # receive thread and main thread both write to the socket
+sent = {}                        # message id -> (time sent, receiver)
+pending_read = []                # (sender, id) of messages shown but not yet marked read
+pending_lock = threading.Lock()
+delay_log = None                 # path of the CSV file for measured delays
+
+def send_status(sock, to, kind, msg_id=""):
+    data = json.dumps({"to": to, "kind": kind, "id": msg_id})
+    with SEND_LOCK:
+        send_frame(sock, STATUS, data.encode())
+
+def log_delay(kind, msg_id, ms):
+    if delay_log:
+        with open(delay_log, "a") as f:
+            f.write(f"{time.time():.3f},{kind},{msg_id},{ms:.2f}\n")
+
+def show_status(data):
+    kind, who = data.get("kind"), data.get("from")
+    if kind == "typing":
+        print(f"\n* {who} is typing...\n> ", end="", flush=True)
+        return
+    started = sent.get(data.get("id"))
+    if started is None:
+        return
+    ms = (time.perf_counter() - started[0]) * 1000
+    log_delay(kind, data["id"], ms)
+    print(f"\n* {who} {kind} your message ({ms:.1f} ms round trip)\n> ", end="", flush=True)
 online_now = []
 
 def authenticate(sock):
@@ -46,9 +75,15 @@ def receive(sock):
                     when = time.strftime("%H:%M", time.localtime(m["ts"]))
                     print(f"[{when}] {m['from']}: {m['text']}")
                 print("> ", end="", flush=True)
+            elif msg_type == STATUS:
+                show_status(json.loads(payload))
             elif msg_type == MSG:
                 data = json.loads(payload)
                 print(f"\n{data['from']}: {data['text']}\n> ", end="", flush=True)
+                if data.get("id"):
+                    send_status(sock, data["from"], "delivered", data["id"])
+                    with pending_lock:
+                        pending_read.append((data["from"], data["id"]))
             else:
                 print(f"\nserver: {payload.decode()}\n> ", end="", flush=True)
     except (OSError, ValueError):
@@ -69,7 +104,10 @@ def main():
     parser.add_argument("--port", type=int)
     parser.add_argument("--config", default="config.json")
     parser.add_argument("--cafile", help="server certificate file (turns TLS on)")
+    parser.add_argument("--delay-log", help="CSV file to record measured receipt delays")
     args = parser.parse_args()
+    global delay_log
+    delay_log = args.delay_log
     config = load_config(args.config)
 
     host, port = args.host, args.port or config["tcp_port"]
@@ -100,16 +138,26 @@ def main():
         authenticate(sock)
         threading.Thread(target=heartbeat_loop, args=(config, host, my_name, show_presence),
                          daemon=True).start()
-        print("send with: @name message   /send name path   /history name   /online   /group create|join name   #group message   (/quit to leave)")
+        print("send with: @name message   /send name path   /history name   /online   /typing name   /group create|join name   #group message   (/quit to leave)")
         threading.Thread(target=receive, args=(sock,), daemon=True).start()
         while True:
             text = input("> ")
+            with pending_lock:
+                to_mark, pending_read[:] = list(pending_read), []
+            for sender, msg_id in to_mark:         # pressing Enter means the user saw the message
+                send_status(sock, sender, "read", msg_id)
             if text == "/quit":
                 break
+            if text == "":
+                continue
+            if text.startswith("/typing "):
+                send_status(sock, text[8:].strip(), "typing")
+                continue
             if text.startswith("/send "):
                 parts = text.split(" ", 2)
                 if len(parts) == 3 and os.path.isfile(os.path.expanduser(parts[2])):
-                    send_file(sock, parts[1], os.path.expanduser(parts[2]))
+                    with SEND_LOCK:
+                        send_file(sock, parts[1], os.path.expanduser(parts[2]))
                 else:
                     print("use: /send name path-to-file")
                 continue
@@ -117,26 +165,32 @@ def main():
                 print("online:", ", ".join(online_now) or "(none yet)")
                 continue
             if text.startswith("/history "):
-                send_frame(sock, HISTORY, json.dumps({"with": text[9:].strip()}).encode())
+                with SEND_LOCK:
+                    send_frame(sock, HISTORY, json.dumps({"with": text[9:].strip()}).encode())
                 continue
             if text.startswith("/group "):
                 parts = text.split()
                 if len(parts) == 3 and parts[1] in ("create", "join"):
                     data = json.dumps({"action": parts[1], "name": parts[2].lstrip("#")})
-                    send_frame(sock, GROUP, data.encode())
+                    with SEND_LOCK:
+                        send_frame(sock, GROUP, data.encode())
                 else:
                     print("use: /group create name   or   /group join name")
                 continue
             if text.startswith("#") and " " in text:
                 to, message = text.split(" ", 1)
-                send_frame(sock, MSG, json.dumps({"to": to, "text": message}).encode())
+                with SEND_LOCK:
+                    send_frame(sock, MSG, json.dumps({"to": to, "text": message}).encode())
                 continue
             if not text.startswith("@") or " " not in text:
                 print("use: @name message")
                 continue
             to, message = text[1:].split(" ", 1)
-            data = json.dumps({"to": to, "text": message})
-            send_frame(sock, MSG, data.encode())
+            msg_id = uuid.uuid4().hex[:8]
+            data = json.dumps({"to": to, "text": message, "id": msg_id})
+            sent[msg_id] = (time.perf_counter(), to)
+            with SEND_LOCK:
+                send_frame(sock, MSG, data.encode())
 
 if __name__ == "__main__":
     main()
