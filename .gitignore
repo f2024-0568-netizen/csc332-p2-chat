@@ -229,3 +229,4 @@ server.key
 server.crt
 keys.log
 server.log
+sslkeys.log

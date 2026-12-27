@@ -182,6 +182,17 @@ def authenticate(conn, users_file):
             return username
         send_frame(conn, ERROR, b"wrong details or name taken")
 
+def close_tls(conn):
+    """Send the TLS close_notify (if TLS is on) and close the socket cleanly."""
+    try:
+        if isinstance(conn, ssl.SSLSocket):
+            conn.settimeout(2)            # never wait long for a peer that has gone away
+            conn = conn.unwrap()          # returns the plain socket after close_notify
+    except (OSError, ValueError):
+        pass
+    conn.close()
+
+
 def handle_client(conn, addr, users_file, tls_context=None):
     log.info("connected: %s", addr)
     if tls_context is not None:
@@ -193,7 +204,7 @@ def handle_client(conn, addr, users_file, tls_context=None):
             return
     lock = threading.Lock()
     username = None
-    with conn:
+    try:
         try:
             username = authenticate(conn, users_file)
             with online_lock:
@@ -209,6 +220,8 @@ def handle_client(conn, addr, users_file, tls_context=None):
             with online_lock:
                 if online.get(username) == (conn, lock):
                     del online[username]
+    finally:
+        close_tls(conn)
 
 def main():
     parser = argparse.ArgumentParser()

@@ -2,6 +2,7 @@ import argparse
 import getpass
 import json
 import os
+import select
 import socket
 import ssl
 import threading
@@ -62,10 +63,24 @@ def authenticate(sock):
             my_name = username
             return
 
+quitting = threading.Event()     # set by the main thread when the user types /quit
+
+def wait_readable(sock):
+    """Wait until data arrives or the user quits. Returns False on quit."""
+    # select() only watches the socket; it never runs a TLS read, so it is safe to
+    # stop here without disturbing the SSL state.
+    while not quitting.is_set():
+        ready, _, _ = select.select([sock], [], [], 0.2)
+        if ready:
+            return True
+    return False
+
 def receive(sock):
     files = FileReceiver()
     try:
         while True:
+            if not wait_readable(sock):
+                return
             msg_type, payload = recv_frame(sock)
             if msg_type in (FILE_OFFER, FILE_CHUNK, FILE_END):
                 files.handle(msg_type, payload)
@@ -88,6 +103,17 @@ def receive(sock):
                 print(f"\nserver: {payload.decode()}\n> ", end="", flush=True)
     except (OSError, ValueError):
         print("\ndisconnected")
+
+def close_session(sock, reader):
+    """Stop the receive thread, then send TLS close_notify so the server sees a clean close."""
+    quitting.set()                    # the reader exits at its next check (within 0.2 s)
+    reader.join(timeout=2)            # never unwrap while another thread is still reading
+    if isinstance(sock, ssl.SSLSocket):
+        try:
+            sock.settimeout(2)
+            sock.unwrap()             # sends our close_notify and waits briefly for the server's
+        except (OSError, ValueError):
+            pass
 
 def show_presence(names, previous):
     global online_now
@@ -139,7 +165,8 @@ def main():
         threading.Thread(target=heartbeat_loop, args=(config, host, my_name, show_presence),
                          daemon=True).start()
         print("send with: @name message   /send name path   /history name   /online   /typing name   /group create|join name   #group message   (/quit to leave)")
-        threading.Thread(target=receive, args=(sock,), daemon=True).start()
+        reader = threading.Thread(target=receive, args=(sock,), daemon=True)
+        reader.start()
         while True:
             text = input("> ")
             with pending_lock:
@@ -191,6 +218,7 @@ def main():
             sent[msg_id] = (time.perf_counter(), to)
             with SEND_LOCK:
                 send_frame(sock, MSG, data.encode())
+        close_session(sock, reader)
 
 if __name__ == "__main__":
     main()
