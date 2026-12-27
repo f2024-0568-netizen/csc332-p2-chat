@@ -10,6 +10,7 @@ from protocol import recv_frame, send_frame
 
 MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
 HISTORY = 9
+GROUP = 10
 
 DB_PATH = "chat.db"             # set from --db in main()
 
@@ -51,6 +52,44 @@ def forward_file(conn, lock, username, routes, msg_type, payload):
     if msg_type == FILE_END:
         routes.pop(transfer_id, None)
 
+def group_command(conn, lock, username, payload):
+    try:
+        data = json.loads(payload)
+        action, name = str(data["action"]), str(data["name"])[:30]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        send_safe(conn, lock, ERROR, b"bad group request")
+        return
+    if not name.isalnum():
+        send_safe(conn, lock, ERROR, b"group names use letters and digits only")
+    elif action == "create" and storage.create_group(DB_PATH, name, username):
+        send_safe(conn, lock, GROUP, f"group #{name} created, you are in it".encode())
+    elif action == "create":
+        send_safe(conn, lock, ERROR, b"that group name is taken")
+    elif action == "join" and storage.join_group(DB_PATH, name, username):
+        send_safe(conn, lock, GROUP, f"you joined #{name}".encode())
+    elif action == "join":
+        send_safe(conn, lock, ERROR, b"no such group")
+    else:
+        send_safe(conn, lock, ERROR, b"unknown group action")
+
+def group_message(conn, lock, username, name, text):
+    members = storage.group_members(DB_PATH, name)
+    if username not in members:
+        send_safe(conn, lock, ERROR, b"you are not in that group")
+        return
+    for member in members:
+        if member == username:
+            continue
+        with online_lock:
+            target = online.get(member)
+        out = json.dumps({"from": f"{username} in #{name}", "text": text}).encode()
+        try:
+            if target is None:
+                raise OSError
+            send_safe(*target, MSG, out)
+        except OSError:
+            storage.save_message(DB_PATH, f"{username} in #{name}", member, text, delivered=False)
+
 def chat(conn, lock, username):
     routes = {}                  # transfer id -> receiver
     while True:
@@ -67,6 +106,9 @@ def chat(conn, lock, username):
             send_safe(conn, lock, HISTORY, json.dumps(
                 storage.history(DB_PATH, username, other)).encode())
             continue
+        if msg_type == GROUP:
+            group_command(conn, lock, username, payload)
+            continue
         if msg_type != MSG:
             continue
         try:
@@ -74,6 +116,9 @@ def chat(conn, lock, username):
             to, text = str(data["to"]), str(data["text"])[:4000]
         except (ValueError, KeyError, TypeError, RecursionError):
             send_safe(conn, lock, ERROR, b"bad message")
+            continue
+        if to.startswith("#"):
+            group_message(conn, lock, username, to[1:], text)
             continue
         with online_lock:
             target = online.get(to)
