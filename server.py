@@ -1,6 +1,8 @@
 import argparse
 import json
+import os
 import socket
+import ssl
 import threading
 
 from auth import check_login, register
@@ -152,8 +154,15 @@ def authenticate(conn, users_file):
             return username
         send_frame(conn, ERROR, b"wrong details or name taken")
 
-def handle_client(conn, addr, users_file):
+def handle_client(conn, addr, users_file, tls_context=None):
     print("connected:", addr)
+    if tls_context is not None:
+        try:
+            conn = tls_context.wrap_socket(conn, server_side=True)
+        except (OSError, ValueError) as e:     # includes ssl.SSLError
+            print("TLS handshake failed:", addr, e)
+            conn.close()
+            return
     lock = threading.Lock()
     username = None
     with conn:
@@ -180,7 +189,19 @@ def main():
     parser.add_argument("--users", default="users.json")
     parser.add_argument("--db", default="chat.db")
     parser.add_argument("--config", default="config.json")
+    parser.add_argument("--cert", help="TLS certificate file (turns TLS on)")
+    parser.add_argument("--key", help="TLS private key file")
     args = parser.parse_args()
+    tls_context = None
+    if args.cert:
+        tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls_context.load_cert_chain(args.cert, args.key)
+        if os.environ.get("SSLKEYLOGFILE"):          # lets Wireshark decrypt our own captures
+            tls_context.keylog_filename = os.environ["SSLKEYLOGFILE"]
+        print("TLS is on")
+    else:
+        print("WARNING: TLS is off, traffic is readable on the network")
     config = load_config(args.config)
     config["tcp_port"] = args.port
     presence = PresenceServer(config)
@@ -194,7 +215,7 @@ def main():
         print("listening on", args.host, args.port)
         while True:
             conn, addr = server.accept()
-            threading.Thread(target=handle_client, args=(conn, addr, args.users), daemon=True).start()
+            threading.Thread(target=handle_client, args=(conn, addr, args.users, tls_context), daemon=True).start()
 
 if __name__ == "__main__":
     main()
