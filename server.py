@@ -5,9 +5,13 @@ import threading
 
 from auth import check_login, register
 from filetransfer import FILE_CHUNK, FILE_END, FILE_OFFER, ID_LEN
+import storage
 from protocol import recv_frame, send_frame
 
 MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
+HISTORY = 9
+
+DB_PATH = "chat.db"             # set from --db in main()
 
 online = {}                      # username -> (socket, send lock)
 online_lock = threading.Lock()
@@ -54,6 +58,15 @@ def chat(conn, lock, username):
         if msg_type in (FILE_OFFER, FILE_CHUNK, FILE_END):
             forward_file(conn, lock, username, routes, msg_type, payload)
             continue
+        if msg_type == HISTORY:
+            try:
+                other = str(json.loads(payload)["with"])
+            except (ValueError, KeyError, TypeError, RecursionError):
+                send_safe(conn, lock, ERROR, b"bad history request")
+                continue
+            send_safe(conn, lock, HISTORY, json.dumps(
+                storage.history(DB_PATH, username, other)).encode())
+            continue
         if msg_type != MSG:
             continue
         try:
@@ -65,13 +78,16 @@ def chat(conn, lock, username):
         with online_lock:
             target = online.get(to)
         if target is None:
-            send_safe(conn, lock, ERROR, b"user is not online")
+            storage.save_message(DB_PATH, username, to, text, delivered=False)
+            send_safe(conn, lock, ERROR, b"user is offline, message saved for next login")
             continue
         out = json.dumps({"from": username, "text": text}).encode()
         try:
             send_safe(*target, MSG, out)
+            storage.save_message(DB_PATH, username, to, text, delivered=True)
         except OSError:
-            send_safe(conn, lock, ERROR, b"could not deliver")
+            storage.save_message(DB_PATH, username, to, text, delivered=False)
+            send_safe(conn, lock, ERROR, b"could not deliver, saved for next login")
 
 def authenticate(conn, users_file):
     while True:
@@ -99,6 +115,9 @@ def handle_client(conn, addr, users_file):
             with online_lock:
                 online[username] = (conn, lock)
             print("logged in:", username)
+            for m in storage.take_pending(DB_PATH, username):
+                send_safe(conn, lock, MSG, json.dumps(
+                    {"from": m["from"], "text": "(offline) " + m["text"]}).encode())
             chat(conn, lock, username)
         except (OSError, ValueError) as e:
             print("disconnected:", addr, e)
@@ -112,7 +131,11 @@ def main():
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--users", default="users.json")
+    parser.add_argument("--db", default="chat.db")
     args = parser.parse_args()
+    global DB_PATH
+    DB_PATH = args.db
+    storage.init(DB_PATH)
 
     with socket.create_server((args.host, args.port)) as server:
         print("listening on", args.host, args.port)
