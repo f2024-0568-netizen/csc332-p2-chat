@@ -1,0 +1,7 @@
+{
+  "discovery_group": "239.1.1.7",
+  "discovery_port": 5051,
+  "tcp_port": 5050,
+  "heartbeat_seconds": 5,
+  "offline_after_seconds": 15
+}
