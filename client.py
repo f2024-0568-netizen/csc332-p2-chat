@@ -11,6 +11,7 @@ from protocol import recv_frame, send_frame
 
 MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
 HISTORY = 9
+GROUP = 10
 
 def authenticate(sock):
     while True:
@@ -54,7 +55,7 @@ def main():
 
     with socket.create_connection((args.host, args.port)) as sock:
         authenticate(sock)
-        print("send with: @name message   /send name path   /history name   (/quit to leave)")
+        print("send with: @name message   /send name path   /history name   /group create|join name   #group message   (/quit to leave)")
         threading.Thread(target=receive, args=(sock,), daemon=True).start()
         while True:
             text = input("> ")
@@ -69,6 +70,18 @@ def main():
                 continue
             if text.startswith("/history "):
                 send_frame(sock, HISTORY, json.dumps({"with": text[9:].strip()}).encode())
+                continue
+            if text.startswith("/group "):
+                parts = text.split()
+                if len(parts) == 3 and parts[1] in ("create", "join"):
+                    data = json.dumps({"action": parts[1], "name": parts[2].lstrip("#")})
+                    send_frame(sock, GROUP, data.encode())
+                else:
+                    print("use: /group create name   or   /group join name")
+                continue
+            if text.startswith("#") and " " in text:
+                to, message = text.split(" ", 1)
+                send_frame(sock, MSG, json.dumps({"to": to, "text": message}).encode())
                 continue
             if not text.startswith("@") or " " not in text:
                 print("use: @name message")
