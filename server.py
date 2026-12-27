@@ -15,6 +15,8 @@ from protocol import recv_frame, send_frame
 MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
 HISTORY = 9
 GROUP = 10
+STATUS = 11
+STATUS_KINDS = ("typing", "delivered", "read")
 
 DB_PATH = "chat.db"             # set from --db in main()
 
@@ -94,6 +96,25 @@ def group_message(conn, lock, username, name, text):
         except OSError:
             storage.save_message(DB_PATH, f"{username} in #{name}", member, text, delivered=False)
 
+def forward_status(username, payload):
+    """Pass a typing / delivered / read notice to the other user. Dropped if they are offline."""
+    try:
+        data = json.loads(payload)
+        to, kind = str(data["to"]), str(data["kind"])
+        msg_id = str(data.get("id", ""))[:32]
+    except (ValueError, KeyError, TypeError, RecursionError, AttributeError):
+        return
+    if kind not in STATUS_KINDS:
+        return
+    with online_lock:
+        target = online.get(to)
+    if target is not None:
+        try:
+            send_safe(*target, STATUS, json.dumps(
+                {"from": username, "kind": kind, "id": msg_id}).encode())
+        except OSError:
+            pass
+
 def chat(conn, lock, username):
     routes = {}                  # transfer id -> receiver
     while True:
@@ -113,12 +134,16 @@ def chat(conn, lock, username):
         if msg_type == GROUP:
             group_command(conn, lock, username, payload)
             continue
+        if msg_type == STATUS:
+            forward_status(username, payload)
+            continue
         if msg_type != MSG:
             continue
         try:
             data = json.loads(payload)
             to, text = str(data["to"]), str(data["text"])[:4000]
-        except (ValueError, KeyError, TypeError, RecursionError):
+            msg_id = str(data.get("id", ""))[:32]
+        except (ValueError, KeyError, TypeError, RecursionError, AttributeError):
             send_safe(conn, lock, ERROR, b"bad message")
             continue
         if to.startswith("#"):
@@ -130,7 +155,7 @@ def chat(conn, lock, username):
             storage.save_message(DB_PATH, username, to, text, delivered=False)
             send_safe(conn, lock, ERROR, b"user is offline, message saved for next login")
             continue
-        out = json.dumps({"from": username, "text": text}).encode()
+        out = json.dumps({"from": username, "text": text, "id": msg_id}).encode()
         try:
             send_safe(*target, MSG, out)
             storage.save_message(DB_PATH, username, to, text, delivered=True)
