@@ -4,11 +4,13 @@ import json
 import os
 import socket
 import threading
+import time
 
 from filetransfer import FILE_CHUNK, FILE_END, FILE_OFFER, FileReceiver, send_file
 from protocol import recv_frame, send_frame
 
 MSG, REGISTER, LOGIN, AUTH_OK, ERROR = 1, 2, 3, 4, 5
+HISTORY = 9
 
 def authenticate(sock):
     while True:
@@ -30,6 +32,12 @@ def receive(sock):
             msg_type, payload = recv_frame(sock)
             if msg_type in (FILE_OFFER, FILE_CHUNK, FILE_END):
                 files.handle(msg_type, payload)
+            elif msg_type == HISTORY:
+                print()
+                for m in json.loads(payload):
+                    when = time.strftime("%H:%M", time.localtime(m["ts"]))
+                    print(f"[{when}] {m['from']}: {m['text']}")
+                print("> ", end="", flush=True)
             elif msg_type == MSG:
                 data = json.loads(payload)
                 print(f"\n{data['from']}: {data['text']}\n> ", end="", flush=True)
@@ -46,7 +54,7 @@ def main():
 
     with socket.create_connection((args.host, args.port)) as sock:
         authenticate(sock)
-        print("send with: @name message   /send name path   (/quit to leave)")
+        print("send with: @name message   /send name path   /history name   (/quit to leave)")
         threading.Thread(target=receive, args=(sock,), daemon=True).start()
         while True:
             text = input("> ")
@@ -58,6 +66,9 @@ def main():
                     send_file(sock, parts[1], os.path.expanduser(parts[2]))
                 else:
                     print("use: /send name path-to-file")
+                continue
+            if text.startswith("/history "):
+                send_frame(sock, HISTORY, json.dumps({"with": text[9:].strip()}).encode())
                 continue
             if not text.startswith("@") or " " not in text:
                 print("use: @name message")
